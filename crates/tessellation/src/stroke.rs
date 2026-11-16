@@ -2137,9 +2137,21 @@ fn compute_join_side_positions(
         back_vertex_overshoots = d_next.min(d_prev) > 0.0;
     }
 
+    // As in the fixed-width code path, don't fold when an unclipped miter join
+    // is requested. The fold would be discarded later on anyway (a single
+    // vertex is emitted for this side below), and the overshooting concave
+    // side is better handled as an inner join than by the far intersection of
+    // the offset edges, which can produce flipped triangles.
+    let unclipped_miter = (join.line_join == LineJoin::Miter
+        || join.line_join == LineJoin::MiterClip)
+        && !miter_limit_is_exceeded(normal, miter_limit);
+
     // The folding workaround only applies to "sharp" angles (more than 90 degrees).
     let angle_is_sharp = inward && !forward && normal_same_side;
-    if angle_is_sharp && (back_vertex_overshoots || normal.square_length() < 1e-5) {
+    if !unclipped_miter
+        && angle_is_sharp
+        && (back_vertex_overshoots || normal.square_length() < 1e-5)
+    {
         // Case of an overlapping stroke. In order to prevent the back vertex to create a
         // spike outside of the stroke, we simply don't create it and we'll "fold" the join
         // instead.
@@ -2155,10 +2167,7 @@ fn compute_join_side_positions(
         // stroke. Tessellate this side like a convex join (bevel or round) between the
         // two side positions instead (see issue #891).
         join.inner_join = Some(side);
-    } else if concave
-        || ((join.line_join == LineJoin::Miter || join.line_join == LineJoin::MiterClip)
-            && !miter_limit_is_exceeded(normal, miter_limit))
-    {
+    } else if concave || unclipped_miter {
         let p = join.position + normal * join.half_width;
         join.side_points[side].single_vertex = Some(p);
     } else if join.line_join == LineJoin::MiterClip {
@@ -2332,6 +2341,12 @@ fn get_clip_intersections(
     normal: Vector,
     clip_distance: f32,
 ) -> (Vector, Vector) {
+    if normal.square_length() < 1e-10 {
+        // Degenerate normal (the path doubles back on itself): there is no
+        // meaningful clip line, fall back to a bevel join.
+        return (previous_normal, next_normal);
+    }
+
     let clip_line = Line {
         point: normal.normalize().to_point() * clip_distance,
         vector: tangent(normal),
@@ -2368,7 +2383,13 @@ fn get_clip_intersections(
 // miter_limit = miter_length / stroke_width
 // miter_limit = (normal.length() * half_width) / (2.0 * half_width)
 fn miter_limit_is_exceeded(normal: Vector, miter_limit: f32) -> bool {
-    normal.square_length() > miter_limit * miter_limit * 4.0
+    let sq_len = normal.square_length();
+    // A (near-)zero normal means the two edges (almost) exactly double back on
+    // themselves, in which case the miter length is effectively infinite and
+    // the limit is always exceeded. This must be treated as "exceeded" so that
+    // the join falls back to the bevel/fold code paths instead of emitting a
+    // degenerate miter vertex on top of the join position.
+    sq_len < 1e-10 || sq_len > miter_limit * miter_limit * 4.0
 }
 
 fn side_sign(side: usize) -> f32 {
@@ -3645,4 +3666,317 @@ fn issue_891() {
         &options.with_variable_line_width(0),
         miter_length,
     );
+}
+
+#[test]
+fn sharp_miter_joins() {
+    // Extremely sharp turns and (near-)reversals used to produce NaN vertices,
+    // zero-length normals and flipped triangles, and the miter limit was not
+    // applied consistently (a degenerate normal was treated as "limit not
+    // exceeded"). Tessellate a fixed set of polylines and check that:
+    //  - no NaN or zero-length normal is emitted and triangle winding is
+    //    consistent (via test_path),
+    //  - when the miter limit is exceeded the join is truncated like a bevel
+    //    (no vertex further than half the line width from the path),
+    //  - miter-clip joins are truncated on the clip line at
+    //    miter_limit * half_width from the join (SVG semantics).
+
+    fn distance_to_polyline(p: Point, points: &[Point], closed: bool) -> f32 {
+        let segment_distance = |a: Point, b: Point| {
+            let ab = b - a;
+            let t = ((p - a).dot(ab) / ab.square_length()).clamp(0.0, 1.0);
+            (p - (a + ab * t)).length()
+        };
+        let mut d = f32::MAX;
+        for w in points.windows(2) {
+            d = d.min(segment_distance(w[0], w[1]));
+        }
+        if closed {
+            d = d.min(segment_distance(points[points.len() - 1], points[0]));
+        }
+        d
+    }
+
+    fn tessellate(
+        points: &[Point],
+        closed: bool,
+        options: &StrokeOptions,
+    ) -> VertexBuffers<Point, u16> {
+        let mut path = Path::builder_with_attributes(1);
+        path.begin(points[0], &[1.0]);
+        for p in &points[1..] {
+            path.line_to(*p, &[1.0]);
+        }
+        path.end(closed);
+        let path = path.build();
+
+        // No NaN, no zero-length normal, consistent triangle winding.
+        test_path(path.as_slice(), options, None);
+
+        let mut buffers: VertexBuffers<Point, u16> = VertexBuffers::new();
+        StrokeTessellator::new()
+            .tessellate_path(&path, options, &mut simple_builder(&mut buffers))
+            .unwrap();
+        buffers
+    }
+
+    fn check_max_distance(points: &[Point], closed: bool, options: &StrokeOptions, max_dist: f32) {
+        let buffers = tessellate(points, closed, options);
+        for v in &buffers.vertices {
+            let d = distance_to_polyline(*v, points, closed);
+            assert!(
+                d <= max_dist + 0.01,
+                "vertex {:?} is at distance {} from the path (max {}), options: {:?}",
+                v,
+                d,
+                max_dist,
+                options,
+            );
+        }
+    }
+
+    // All joins of these polylines are (near-)reversals, sharper than what any
+    // reasonable miter limit allows.
+    let reversal_polylines: &[(&[Point], bool)] = &[
+        // Near-exact 180 degree reversal.
+        (
+            &[point(0.0, 0.0), point(10.0, 0.0), point(0.0, 0.001)],
+            false,
+        ),
+        // Exact 180 degree reversal.
+        (&[point(0.0, 0.0), point(10.0, 0.0), point(0.0, 0.0)], false),
+        // Zig-zag with several very sharp turns.
+        (
+            &[
+                point(0.0, 0.0),
+                point(10.0, 0.0),
+                point(0.0, 0.5),
+                point(10.0, 0.5),
+                point(0.0, 1.0),
+            ],
+            false,
+        ),
+    ];
+
+    // Polylines with a mix of sharp and moderate angles.
+    let mixed_polylines: &[(&[Point], bool)] = &[
+        // Very sharp spike.
+        (
+            &[point(0.0, 0.0), point(10.0, 0.0), point(9.999, 0.0001)],
+            false,
+        ),
+        // Sharp angle with a short second edge.
+        (
+            &[point(0.0, 0.0), point(10.0, 0.0), point(10.001, 0.01)],
+            false,
+        ),
+        // Closed triangle with a very sharp corner.
+        (
+            &[point(0.0, 0.0), point(10.0, 0.0), point(0.001, 0.01)],
+            true,
+        ),
+    ];
+
+    let width = 2.0;
+    let hw = width * 0.5;
+
+    for (points, closed) in reversal_polylines.iter().chain(mixed_polylines) {
+        // Bevel and round joins never extend further than half the line width.
+        for line_join in [LineJoin::Bevel, LineJoin::Round] {
+            let options = StrokeOptions::default()
+                .with_line_width(width)
+                .with_line_join(line_join);
+            check_max_distance(points, *closed, &options, hw);
+            check_max_distance(points, *closed, &options.with_variable_line_width(0), hw);
+        }
+
+        // Miter joins with default and extreme miter limits must produce
+        // valid geometry.
+        for miter_limit in [1.0, 4.0, 1000.0] {
+            let options = StrokeOptions::default()
+                .with_line_width(width)
+                .with_line_join(LineJoin::Miter)
+                .with_miter_limit(miter_limit);
+            tessellate(points, *closed, &options);
+            tessellate(points, *closed, &options.with_variable_line_width(0));
+
+            let options = options.with_line_join(LineJoin::MiterClip);
+            tessellate(points, *closed, &options);
+            tessellate(points, *closed, &options.with_variable_line_width(0));
+        }
+    }
+
+    // All joins of the reversal polylines exceed any of these miter limits, so
+    // miter joins must be truncated like bevels.
+    for (points, closed) in reversal_polylines {
+        for miter_limit in [1.0, 4.0] {
+            let options = StrokeOptions::default()
+                .with_line_width(width)
+                .with_line_join(LineJoin::Miter)
+                .with_miter_limit(miter_limit);
+            check_max_distance(points, *closed, &options, hw);
+            check_max_distance(points, *closed, &options.with_variable_line_width(0), hw);
+        }
+
+        // Miter-clip: vertices further than half the line width from the path
+        // must lie on a clip line, at distance miter_limit * half_width from a
+        // join, measured along the join's miter direction.
+        let miter_limit = 2.0;
+        let clip_distance = miter_limit * hw;
+        for variable_width in [false, true] {
+            let mut options = StrokeOptions::default()
+                .with_line_width(width)
+                .with_line_join(LineJoin::MiterClip)
+                .with_miter_limit(miter_limit);
+            if variable_width {
+                options = options.with_variable_line_width(0);
+            }
+            let buffers = tessellate(points, *closed, &options);
+
+            // Miter directions of the joins of this polyline.
+            let n = points.len();
+            let join_count = if *closed { n } else { n - 2 };
+            let mut miters = Vec::new();
+            for i in 0..join_count {
+                let j = if *closed { i } else { i + 1 };
+                let p0 = points[if j == 0 { n - 1 } else { j - 1 }];
+                let p1 = points[j];
+                let p2 = points[(j + 1) % n];
+                let t0 = (p1 - p0).normalize();
+                let t1 = (p2 - p1).normalize();
+                let bisector = t0 + t1;
+                if bisector.square_length() < 1e-4 {
+                    // Degenerate (reversal): falls back to bevel, no clip line.
+                    continue;
+                }
+                let bisector = bisector.normalize();
+                miters.push((p1, vector(-bisector.y, bisector.x)));
+            }
+
+            'vertices: for v in &buffers.vertices {
+                if distance_to_polyline(*v, points, *closed) <= hw + 0.01 {
+                    continue;
+                }
+                // The vertex must be on one of the clip lines (or behind it).
+                for (join, miter_dir) in &miters {
+                    let proj = (*v - *join).dot(*miter_dir);
+                    if proj.abs() <= clip_distance + 0.01 {
+                        continue 'vertices;
+                    }
+                }
+                panic!(
+                    "vertex {:?} is past every clip line (clip distance {}), options: {:?}",
+                    v, clip_distance, options
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn miter_limit_svg_semantics() {
+    // Check the miter limit behavior against SVG semantics on a single join
+    // with a known angle: the outer miter vertex is used when
+    //   miter_length / stroke_width <= miter_limit
+    // the join is truncated to a bevel (miter) or clipped on the clip line at
+    // miter_limit * half_width (miter-clip) otherwise.
+
+    // 150 degree turn at (10, 0): the miter normal length is
+    // 1 / cos(150 / 2 degrees) = 3.8637.
+    let points = &[point(0.0, 0.0), point(10.0, 0.0), point(1.339_745_9, 5.0)];
+    let join = points[1];
+    let width = 2.0;
+    let hw = width * 0.5;
+    let miter_length = 3.863_703_3 * hw;
+    // Unit vector along the outer miter direction.
+    let t0 = (points[1] - points[0]).normalize();
+    let t1 = (points[2] - points[1]).normalize();
+    let bisector = (t0 + t1).normalize();
+    let outer_miter_dir = vector(bisector.y, -bisector.x);
+
+    let tessellate = |options: &StrokeOptions| {
+        let mut path = Path::builder_with_attributes(1);
+        path.begin(points[0], &[1.0]);
+        for p in &points[1..] {
+            path.line_to(*p, &[1.0]);
+        }
+        path.end(false);
+        let path = path.build();
+        test_path(path.as_slice(), options, None);
+        let mut buffers: VertexBuffers<Point, u16> = VertexBuffers::new();
+        StrokeTessellator::new()
+            .tessellate_path(&path, options, &mut simple_builder(&mut buffers))
+            .unwrap();
+        buffers
+    };
+
+    // How far the outer side of the join extends along the miter direction.
+    let outer_extent = |buffers: &VertexBuffers<Point, u16>| {
+        buffers
+            .vertices
+            .iter()
+            .map(|v| (*v - join).dot(outer_miter_dir))
+            .fold(0.0, f32::max)
+    };
+
+    for variable_width in [false, true] {
+        let mut options = StrokeOptions::default()
+            .with_line_width(width)
+            .with_line_join(LineJoin::Miter)
+            .with_line_cap(LineCap::Butt);
+        if variable_width {
+            options = options.with_variable_line_width(0);
+        }
+
+        // The miter ratio is 3.8637 / 2 = 1.93. With a miter limit above
+        // that, the join is a full miter.
+        let extent = outer_extent(&tessellate(&options.with_miter_limit(2.0)));
+        assert!(
+            (extent - miter_length).abs() < 0.01,
+            "expected a miter of length {}, got {} (variable_width: {})",
+            miter_length,
+            extent,
+            variable_width,
+        );
+
+        // With a miter limit below the miter ratio, the join is truncated to
+        // a bevel: the outer side does not extend past half the line width.
+        let extent = outer_extent(&tessellate(&options.with_miter_limit(1.0)));
+        assert!(
+            extent <= hw + 0.01,
+            "expected the miter to be truncated to a bevel, got outer extent {} (variable_width: {})",
+            extent,
+            variable_width,
+        );
+
+        // Miter-clip with a limit above the miter ratio: full miter.
+        let extent = outer_extent(&tessellate(
+            &options
+                .with_line_join(LineJoin::MiterClip)
+                .with_miter_limit(2.0),
+        ));
+        assert!(
+            (extent - miter_length).abs() < 0.01,
+            "expected a miter of length {}, got {} (variable_width: {})",
+            miter_length,
+            extent,
+            variable_width,
+        );
+
+        // Miter-clip with a limit below the miter ratio: the outer side is
+        // clipped exactly on the clip line at miter_limit * half_width.
+        let clip_distance = 1.5 * hw;
+        let extent = outer_extent(&tessellate(
+            &options
+                .with_line_join(LineJoin::MiterClip)
+                .with_miter_limit(1.5),
+        ));
+        assert!(
+            (extent - clip_distance).abs() < 0.01,
+            "expected the miter to be clipped at {}, got {} (variable_width: {})",
+            clip_distance,
+            extent,
+            variable_width,
+        );
+    }
 }
