@@ -369,7 +369,7 @@ impl<const N: usize> Offsetter<N> {
         let num_steps = self.num_steps;
         self.add_quadratic_bezier(&curve, outputs);
         if self.num_steps != num_steps {
-            // See cubic_bezier_to.
+            self.prev_tangent = (curve.to - curve.ctrl).normalize();
             self.prev_endpoint = curve.to;
         }
         self.position = to;
@@ -465,6 +465,7 @@ impl<const N: usize> Offsetter<N> {
         }
 
         let offsets = self.sides.map(|side| side.offset);
+        let num_steps_before = self.num_steps;
         let mut first = true;
         for_each_offsets(curve, offsets, self.tolerance, &mut |sub_curves| {
             let mut segments = sub_curves.map(Seg::Quadratic);
@@ -476,8 +477,10 @@ impl<const N: usize> Offsetter<N> {
                 self.step_without_join(&segments, outputs)
             }
         });
-        self.prev_tangent = (curve.to - curve.ctrl).normalize();
-        self.prev_endpoint = curve.to;
+        if self.num_steps != num_steps_before {
+            self.prev_tangent = (curve.to - curve.ctrl).normalize();
+            self.prev_endpoint = curve.to;
+        }
     }
 
     fn add_cubic_bezier(&mut self, curve: &CubicBezierSegment<f32>, outputs: &mut [&mut dyn PathBuilder; N]) {

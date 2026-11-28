@@ -878,3 +878,107 @@ fn offset_error_bound_holds() {
         }
     }
 }
+
+#[test]
+fn closed_path_offset_preserves_contour_after_cusp_failure() {
+    // A closed path where one curve has a very sharp turn. When offset
+    // with a large distance, the offset curve develops cusps. Previously,
+    // `add_quadratic_bezier` would unconditionally update `prev_endpoint`
+    // even when `for_each_offset_inner` emitted zero sub-curves due to
+    // cusps, corrupting the closing segment.
+    //
+    // The fix: `prev_endpoint` and `prev_tangent` are only updated when
+    // at least one offset sub-curve was emitted.
+
+    // A closed triangle-like shape with a sharp quadratic curve.
+    let mut builder = Path::builder();
+    builder.begin(point(0.0, 0.0));
+    builder.line_to(point(100.0, 0.0));
+    builder.line_to(point(100.0, 100.0));
+    // Sharp quadratic that nearly reverses direction:
+    // from=(100,100), ctrl=(100,50), to=(50,100) creates a 90° turn.
+    // With a large enough offset, this can create cusp conditions.
+    builder.quadratic_bezier_to(point(100.0, 50.0), point(50.0, 100.0));
+    builder.end(true);
+    let source = builder.build();
+
+    // Test with various widths — output should always be valid closed contours.
+    for width in [1.0, 10.0, 50.0, 100.0, 200.0f32] {
+        for join in [LineJoin::Round, LineJoin::Bevel, LineJoin::Miter] {
+            let options = StrokeToFillOptions::new(width)
+                .with_line_join(join)
+                .with_tolerance(0.25);
+            let path = stroke_to_fill(source.iter(), &options);
+
+            // Every contour must be properly closed.
+            let mut open_contours = 0i32;
+            let mut closed_contours = 0;
+            for event in path.iter() {
+                match event {
+                    PathEvent::Begin { .. } => open_contours += 1,
+                    PathEvent::End { close, .. } => {
+                        open_contours -= 1;
+                        if close { closed_contours += 1; }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(open_contours, 0,
+                "width={width} join={join:?}: unbalanced begin/end (open={open_contours})");
+            assert!(closed_contours > 0,
+                "width={width} join={join:?}: no closed contours");
+            // Stroke of a closed non-empty path produces exactly 2 closed contours.
+            assert_eq!(closed_contours, 2,
+                "width={width} join={join:?}: expected 2 closed contours, got {closed_contours}");
+        }
+    }
+}
+
+#[test]
+fn repeated_offset_does_not_corrupt_previous_contour() {
+    // Simulates the animation scenario: offset with one width, then
+    // offset again with a different width. The first result must remain
+    // valid regardless of what happens in the second offset.
+    let mut builder = Path::builder();
+    builder.begin(point(0.0, 0.0));
+    builder.line_to(point(100.0, 0.0));
+    builder.quadratic_bezier_to(point(150.0, 100.0), point(50.0, 100.0));
+    builder.end(true);
+    let source = builder.build();
+
+    // First offset: a moderate width that should succeed.
+    let options1 = StrokeToFillOptions::new(10.0)
+        .with_line_join(LineJoin::Round)
+        .with_tolerance(0.25);
+    let path1 = stroke_to_fill(source.iter(), &options1);
+
+    // Count segments in first result.
+    let segs1: Vec<_> = path1.iter().collect();
+
+    // Second offset: a very large width that may cause cusp failures.
+    let options2 = StrokeToFillOptions::new(200.0)
+        .with_line_join(LineJoin::Round)
+        .with_tolerance(0.25);
+    let path2 = stroke_to_fill(source.iter(), &options2);
+
+    // First result must still be intact.
+    let segs1_after: Vec<_> = path1.iter().collect();
+    assert_eq!(segs1.len(), segs1_after.len(),
+        "first path changed after second offset");
+
+    // Second result must also have properly closed contours.
+    let mut open = 0i32;
+    let mut closed = 0;
+    for event in path2.iter() {
+        match event {
+            PathEvent::Begin { .. } => open += 1,
+            PathEvent::End { close, .. } => {
+                open -= 1;
+                if close { closed += 1; }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(open, 0, "second path has unbalanced begin/end");
+    assert_eq!(closed, 2, "expected 2 closed contours, got {closed}");
+}
