@@ -281,18 +281,99 @@ fn hairpin_turns() {
         let round = past_corner(&stroke(LineJoin::Round));
         assert!((round - hw).abs() < 0.01, "{degrees}: {round}");
 
-        // The miter limit is exceeded so miter joins are bevels.
+        // Miter joins fall back to bevel (limit exceeded) for these nearly-180° turns.
         let miter: Vec<PathEvent> = stroke(LineJoin::Miter).iter().collect();
         let bevel: Vec<PathEvent> = stroke(LineJoin::Bevel).iter().collect();
         assert_eq!(miter, bevel, "{degrees}");
 
-        // The miter is clipped half of the miter length limit past the corner.
+        // The miter clip is clipped to half the miter length limit past the corner.
         let clipped = past_corner(&stroke(LineJoin::MiterClip));
         assert!((clipped - miter_limit * hw).abs() < 0.01, "{degrees}: {clipped}");
     }
 }
 
 #[test]
+fn hairpin_reversal_caps_are_not_pierced() {
+    // A nearly-180° fold-back (reverse segment). When the stroke is thick
+    // and the miter limit is low, the inner-join fold must not extend past
+    // the start or end caps.
+    let hw = 4.0; // stroke width 8
+    let miter_limit = 2.0;
+
+    for degrees in [150.0f32, 160.0, 170.0, 175.0, 178.0, 179.0, 179.5, 179.9] {
+        let a = (180.0 - degrees).to_radians();
+        let corner = point(100.0, 0.0);
+        let d_out = Vector::new(-a.cos(), a.sin());
+        let hairpin = [point(0.0, 0.0), corner, corner + d_out * 100.0];
+
+        let options = StrokeToFillOptions::new(hw * 2.0)
+            .with_line_join(LineJoin::Miter)
+            .with_miter_limit(miter_limit)
+            .with_line_cap(LineCap::Butt);
+        let path = stroke_polyline(&hairpin, false, &options);
+
+        // The start cap is at (0,0) and the end cap is near (0,0) as well.
+        // The stroke outline must not extend past x=0 beyond the half width.
+        let min_x = -extent(&path, Vector::new(-1.0, 0.0));
+        assert!(
+            min_x >= -hw - 0.1,
+            "{degrees}°: outline extends to x={min_x}, past the cap at x=0"
+        );
+
+        // The outline must not extend past the endpoint of the path either.
+        let end_x = (corner + d_out * 100.0).x;
+        let max_x = extent(&path, Vector::new(1.0, 0.0));
+        let cap_limit = end_x.max(corner.x) + hw;
+        assert!(
+            max_x <= cap_limit + 0.1,
+            "{degrees}°: outline extends to x={max_x}, past cap limit {cap_limit}"
+        );
+    }
+
+    // Explicit reverse-segment: stroke=width8; join=miter; limit=2
+    // Same polyline compared across miter, round, and bevel joins at the
+    // nearly-180° turn — only the join cap bounding box should differ.
+    for degrees in [150.0f32, 170.0, 179.0] {
+        let a = (180.0 - degrees).to_radians();
+        let corner = point(100.0, 0.0);
+        let d_out = Vector::new(-a.cos(), a.sin());
+        let hairpin = [point(0.0, 0.0), corner, corner + d_out * 100.0];
+
+        let miter = stroke_polyline(
+            &hairpin,
+            false,
+            &StrokeToFillOptions::new(hw * 2.0)
+                .with_line_join(LineJoin::Miter)
+                .with_miter_limit(miter_limit)
+                .with_line_cap(LineCap::Butt),
+        );
+        let round = stroke_polyline(
+            &hairpin,
+            false,
+            &StrokeToFillOptions::new(hw * 2.0)
+                .with_line_join(LineJoin::Round)
+                .with_miter_limit(miter_limit)
+                .with_line_cap(LineCap::Butt),
+        );
+        let bevel = stroke_polyline(
+            &hairpin,
+            false,
+            &StrokeToFillOptions::new(hw * 2.0)
+                .with_line_join(LineJoin::Bevel)
+                .with_miter_limit(miter_limit)
+                .with_line_cap(LineCap::Butt),
+        );
+
+        // The bounding boxes must not extend past the theoretical caps.
+        for path in [&miter, &round, &bevel] {
+            let min_x = -extent(path, Vector::new(-1.0, 0.0));
+            let max_x = extent(path, Vector::new(1.0, 0.0));
+            assert!(min_x >= -hw - 0.2, "min_x={min_x} for {degrees}°");
+            assert!(max_x <= corner.x + hw + 0.2, "max_x={max_x} for {degrees}°");
+        }
+    }
+}
+
 fn closed_two_point_sub_path() {
     let options = StrokeToFillOptions::new(10.0).with_line_join(LineJoin::Round);
     let path = stroke_polyline(&[point(0.0, 0.0), point(100.0, 0.0)], true, &options);

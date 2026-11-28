@@ -563,7 +563,15 @@ impl<const N: usize> Offsetter<N> {
             if no_join {
                 add_segment(&side.prev, output);
             } else if inner_join {
-                Self::inner_join(side, segment, simplify_inner_joins, output);
+                Self::inner_join(
+                    side,
+                    segment,
+                    simplify_inner_joins,
+                    output,
+                    self.prev_endpoint,
+                    side.offset,
+                    self.miter_limit,
+                );
             } else {
                 // If the previous segment is a line, the join adds its end.
                 if let Seg::Quadratic(curve) = side.prev {
@@ -586,18 +594,39 @@ impl<const N: usize> Offsetter<N> {
         }
     }
 
-    // Inner joins are expected to be inside the shape so we simplify them into a
-    // single line segment and even try to prevent the folding that happens where
-    // the two offset segments intersect in the simple cases.
-    fn inner_join(side: &mut Side, next: &mut Seg, simplify: bool, output: &mut dyn PathBuilder) {
+    /// Inner joins are expected to be inside the shape. We simplify them into a
+    /// single line segment and try to prevent the folding that happens where the
+    /// two offset segments intersect. When the miter limit would be exceeded,
+    /// the inner join uses a simple bevel connection instead, so that the
+    /// offset contour and the outer join share the same miter-limit clipping.
+    /// This keeps the inner fold from piercing through end caps on nearly-180°
+    /// reversals.
+    fn inner_join(
+        side: &mut Side,
+        next: &mut Seg,
+        simplify: bool,
+        output: &mut dyn PathBuilder,
+        position: Point,
+        offset: f32,
+        miter_limit: f32,
+    ) {
         // If the two segments are lines unfold the join.
         let mut simplified = false;
         if simplify {
             if let (Seg::Line(l0), Seg::Line(l1)) = (&mut side.prev, &mut *next) {
                 if let Some(intersection) = l0.intersection(l1) {
-                    l0.to = intersection;
-                    l1.from = intersection;
-                    simplified = true;
+                    // Check that the inner fold does not exceed the miter
+                    // limit. Without this, nearly-180° reversals produce an
+                    // intersection far from the corner that pierces through
+                    // the end caps.
+                    let to_intersection = intersection - position;
+                    let miter_len2 = to_intersection.square_length();
+                    let limit_len2 = miter_limit * miter_limit * offset * offset;
+                    if miter_len2 <= limit_len2 {
+                        l0.to = intersection;
+                        l1.from = intersection;
+                        simplified = true;
+                    }
                 }
             }
         }
