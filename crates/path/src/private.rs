@@ -64,10 +64,28 @@ pub fn flatten_quadratic_bezier(
     builder: &mut impl PathBuilder,
     buffer: &mut [f32],
 ) -> EndpointId {
+    debug_assert!(from.x.is_finite());
+    debug_assert!(from.y.is_finite());
+    debug_assert!(to.x.is_finite());
+    debug_assert!(to.y.is_finite());
     let curve = QuadraticBezierSegment { from, ctrl, to };
     let n = attributes.len();
     let mut id = EndpointId::INVALID;
+    let mut first = true;
     curve.for_each_flattened_with_t(tolerance, &mut |line, t| {
+        // The very first line segment must start at `from`, which is
+        // the position the inner builder is expected to be at.
+        if first {
+            debug_assert!(
+                (line.from - from).length() <= 1e-5,
+                "flatten_quadratic_bezier: first line.from {:?} != expected from {:?}",
+                line.from,
+                from
+            );
+            first = false;
+        }
+        debug_assert!(line.to.x.is_finite());
+        debug_assert!(line.to.y.is_finite());
         let attr = if t.end == 1.0 {
             attributes
         } else {
@@ -80,6 +98,9 @@ pub fn flatten_quadratic_bezier(
         };
         id = builder.line_to(line.to, attr);
     });
+    // After flattening, the last line_to should have set the inner builder's
+    // position to `to`.  The caller is responsible for updating its own
+    // current_position accordingly.
 
     id
 }
@@ -95,6 +116,10 @@ pub fn flatten_cubic_bezier(
     builder: &mut impl PathBuilder,
     buffer: &mut [f32],
 ) -> EndpointId {
+    debug_assert!(from.x.is_finite());
+    debug_assert!(from.y.is_finite());
+    debug_assert!(to.x.is_finite());
+    debug_assert!(to.y.is_finite());
     let curve = CubicBezierSegment {
         from,
         ctrl1,
@@ -103,7 +128,19 @@ pub fn flatten_cubic_bezier(
     };
     let n = attributes.len();
     let mut id = EndpointId::INVALID;
+    let mut first = true;
     curve.for_each_flattened_with_t(tolerance, &mut |line, t| {
+        if first {
+            debug_assert!(
+                (line.from - from).length() <= 1e-5,
+                "flatten_cubic_bezier: first line.from {:?} != expected from {:?}",
+                line.from,
+                from
+            );
+            first = false;
+        }
+        debug_assert!(line.to.x.is_finite());
+        debug_assert!(line.to.y.is_finite());
         let attr = if t.end == 1.0 {
             attributes
         } else {

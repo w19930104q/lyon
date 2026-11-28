@@ -941,6 +941,7 @@ pub trait Build {
 pub struct Flattened<Builder> {
     builder: Builder,
     current_position: Point,
+    first_position: Point,
     tolerance: f32,
     prev_attributes: Vec<f32>,
     attribute_buffer: Vec<f32>,
@@ -960,13 +961,17 @@ impl<Builder: PathBuilder> PathBuilder for Flattened<Builder> {
     }
 
     fn begin(&mut self, at: Point, attributes: Attributes) -> EndpointId {
+        self.first_position = at;
         self.current_position = at;
         self.prev_attributes.copy_from_slice(attributes);
         self.builder.begin(at, attributes)
     }
 
     fn end(&mut self, close: bool) {
-        self.builder.end(close)
+        self.builder.end(close);
+        if close {
+            self.current_position = self.first_position;
+        }
     }
 
     fn line_to(&mut self, to: Point, attributes: Attributes) -> EndpointId {
@@ -982,6 +987,8 @@ impl<Builder: PathBuilder> PathBuilder for Flattened<Builder> {
         to: Point,
         attributes: Attributes,
     ) -> EndpointId {
+        debug_assert!(self.current_position.x.is_finite());
+        debug_assert!(self.current_position.y.is_finite());
         let id = crate::private::flatten_quadratic_bezier(
             self.tolerance,
             self.current_position,
@@ -993,6 +1000,8 @@ impl<Builder: PathBuilder> PathBuilder for Flattened<Builder> {
             &mut self.attribute_buffer,
         );
         self.current_position = to;
+        debug_assert!(self.current_position.x.is_finite());
+        debug_assert!(self.current_position.y.is_finite());
         self.prev_attributes.copy_from_slice(attributes);
 
         id
@@ -1005,6 +1014,8 @@ impl<Builder: PathBuilder> PathBuilder for Flattened<Builder> {
         to: Point,
         attributes: Attributes,
     ) -> EndpointId {
+        debug_assert!(self.current_position.x.is_finite());
+        debug_assert!(self.current_position.y.is_finite());
         let id = crate::private::flatten_cubic_bezier(
             self.tolerance,
             self.current_position,
@@ -1017,6 +1028,8 @@ impl<Builder: PathBuilder> PathBuilder for Flattened<Builder> {
             &mut self.attribute_buffer,
         );
         self.current_position = to;
+        debug_assert!(self.current_position.x.is_finite());
+        debug_assert!(self.current_position.y.is_finite());
         self.prev_attributes.copy_from_slice(attributes);
 
         id
@@ -1033,6 +1046,7 @@ impl<Builder: PathBuilder> Flattened<Builder> {
         Flattened {
             builder,
             current_position: point(0.0, 0.0),
+            first_position: point(0.0, 0.0),
             tolerance,
             prev_attributes: vec![0.0; n],
             attribute_buffer: vec![0.0; n],
@@ -1048,6 +1062,10 @@ impl<Builder: PathBuilder> Flattened<Builder> {
 
     pub fn set_tolerance(&mut self, tolerance: f32) {
         self.tolerance = tolerance
+    }
+
+    pub fn current_position(&self) -> Point {
+        self.current_position
     }
 }
 
@@ -1295,20 +1313,38 @@ impl<Builder: PathBuilder> WithSvg<Builder> {
             x_rotation,
         };
 
+        // Record the expected endpoint before decomposing the arc.
+        let arc_end = arc.to();
+        let arc_start = arc.from();
+
         // If the current position is not on the arc, move or line to the beginning of the
         // arc.
-        let arc_start = arc.from();
         if self.need_moveto {
             self.move_to(arc_start);
         } else if (arc_start - self.current_position).square_length() > 0.01 {
             self.builder.line_to(arc_start, &self.attribute_buffer);
         }
 
+        // Walk through each quadratic bezier segment of the arc, recording the
+        // position before and after each segment so that the arc endpoint reaching
+        // the inner builder can be verified against the expected arc.to().
         arc.for_each_quadratic_bezier(&mut |curve| {
+            debug_assert!(self.current_position.x.is_finite());
+            debug_assert!(self.current_position.y.is_finite());
             self.builder
                 .quadratic_bezier_to(curve.ctrl, curve.to, &self.attribute_buffer);
             self.current_position = curve.to;
+            debug_assert!(self.current_position.x.is_finite());
+            debug_assert!(self.current_position.y.is_finite());
         });
+
+        // After the arc, the current position must match the arc's expected endpoint.
+        debug_assert!(
+            (self.current_position - arc_end).length() <= 1e-4,
+            "arc endpoint mismatch: current_position {:?} != arc.to() {:?}",
+            self.current_position,
+            arc_end
+        );
     }
 
     /// Ensures the current sub-path has a moveto command.
@@ -1820,4 +1856,94 @@ fn top_right_rounded_rect() {
     let tr = path.iter().skip(2).next().unwrap();
     assert_eq!(tr.from(), point(98., 0.));
     assert_eq!(tr.to(), point(100., 2.));
+}
+
+#[test]
+fn flattened_position_across_arc_reconfiguration() {
+    // Simulates path = line -> arc (quadratic beziers) -> line
+    // with tolerance change mid-arc.
+    // Verifies that the Flattened builder tracks current_position
+    // correctly so that the final line starts from the arc endpoint.
+
+    use crate::geom::Arc;
+    use crate::math::*;
+
+    // Build an arc that decomposes into at least 2 quadratic beziers.
+    let arc = Arc {
+        center: point(0.0, 0.0),
+        radii: vector(100.0, 100.0),
+        start_angle: Angle::radians(0.0),
+        sweep_angle: Angle::radians(std::f32::consts::PI * 0.5),
+        x_rotation: Angle::radians(0.0),
+    };
+
+    let arc_end = arc.to();
+
+    // Collect quadratic bezier segments.
+    let mut segments: Vec<(Point, Point, Point)> = Vec::new();
+    arc.for_each_quadratic_bezier(&mut |curve| {
+        segments.push((curve.from, curve.ctrl, curve.to));
+    });
+    assert!(segments.len() >= 2, "need at least 2 quadratic segments");
+
+    // Walk the path manually: line_to -> set_tolerance -> qbez -> set_tolerance -> qbez -> line_to
+    let mut builder = Path::builder().flattened(0.1);
+    let tol1 = 0.1;
+    let tol2 = 0.5;
+
+    // First straight line
+    let line_start = segments[0].0;
+    builder.begin(line_start);
+    builder.line_to(line_start);
+    assert_eq!(builder.inner().current_position(), line_start);
+
+    // Change tolerance then process first quadratic bezier segment
+    builder.inner_mut().set_tolerance(tol2);
+    builder.quadratic_bezier_to(segments[0].1, segments[0].2);
+    assert_eq!(builder.inner().current_position(), segments[0].2);
+
+    // Change tolerance back then process second quadratic bezier segment
+    builder.inner_mut().set_tolerance(tol1);
+    builder.quadratic_bezier_to(segments[1].1, segments[1].2);
+    assert_eq!(builder.inner().current_position(), segments[1].2);
+
+    // Process remaining segments (if any)
+    for seg in &segments[2..] {
+        builder.quadratic_bezier_to(seg.1, seg.2);
+    }
+
+    // Verify position matches arc endpoint
+    assert!(
+        (builder.inner().current_position() - arc_end).length() <= 1e-4,
+        "current_position {:?} != arc.to() {:?}",
+        builder.inner().current_position(),
+        arc_end
+    );
+
+    // Final straight line (next wall) should start from arc endpoint
+    let wall_to = point(150.0, 150.0);
+    builder.line_to(wall_to);
+    assert_eq!(builder.inner().current_position(), wall_to);
+    builder.end(false);
+
+    let path = builder.build();
+
+    // Verify path connectivity: the last point before the final line_to
+    // should be the arc endpoint, and the final line should go from
+    // arc_end to wall_to.
+    let events: Vec<_> = path.iter().collect();
+
+    // Find the last Line event and verify its from/to
+    let last_line = events.iter().rev().find(|evt| matches!(evt, PathEvent::Line { .. }));
+    if let Some(PathEvent::Line { from, to }) = last_line {
+        assert!(
+            (*from - arc_end).length() <= 1e-4,
+            "final line.from {:?} != arc.to() {:?}",
+            from,
+            arc_end
+        );
+        assert_eq!(*to, wall_to);
+    } else {
+        panic!("expected a Line event in the path");
+    }
 }
