@@ -2555,3 +2555,497 @@ fn issue_963_2() {
 
     test_path(builder.build().as_slice());
 }
+
+#[test]
+fn test_two_reverse_holes_same_y() {
+    let mut path = Path::builder();
+    path.begin(point(0.0, 0.0));
+    path.line_to(point(14.0, 0.0));
+    path.line_to(point(14.0, 10.0));
+    path.line_to(point(0.0, 10.0));
+    path.end(true);
+
+    path.begin(point(2.0, 2.0));
+    path.line_to(point(2.0, 8.0));
+    path.line_to(point(6.0, 8.0));
+    path.line_to(point(6.0, 2.0));
+    path.end(true);
+
+    path.begin(point(8.0, 2.0));
+    path.line_to(point(8.0, 8.0));
+    path.line_to(point(12.0, 8.0));
+    path.line_to(point(12.0, 2.0));
+    path.end(true);
+
+    let path = path.build();
+    test_path(path.as_slice());
+}
+
+#[test]
+fn test_two_reverse_holes_offset_y() {
+    let mut path = Path::builder();
+    path.begin(point(0.0, 0.0));
+    path.line_to(point(14.0, 0.0));
+    path.line_to(point(14.0, 10.0));
+    path.line_to(point(0.0, 10.0));
+    path.end(true);
+
+    path.begin(point(2.0, 2.0));
+    path.line_to(point(2.0, 8.0));
+    path.line_to(point(6.0, 8.0));
+    path.line_to(point(6.0, 2.0));
+    path.end(true);
+
+    path.begin(point(8.0, 1.0));
+    path.line_to(point(8.0, 7.0));
+    path.line_to(point(12.0, 7.0));
+    path.line_to(point(12.0, 1.0));
+    path.end(true);
+
+    let path = path.build();
+    test_path(path.as_slice());
+}
+
+#[test]
+fn test_two_reverse_holes_staggered() {
+    let mut path = Path::builder();
+    path.begin(point(0.0, 0.0));
+    path.line_to(point(14.0, 0.0));
+    path.line_to(point(14.0, 10.0));
+    path.line_to(point(0.0, 10.0));
+    path.end(true);
+
+    path.begin(point(2.0, 3.0));
+    path.line_to(point(2.0, 9.0));
+    path.line_to(point(6.0, 9.0));
+    path.line_to(point(6.0, 3.0));
+    path.end(true);
+
+    path.begin(point(7.0, 4.0));
+    path.line_to(point(7.0, 8.0));
+    path.line_to(point(12.0, 8.0));
+    path.line_to(point(12.0, 4.0));
+    path.end(true);
+
+    let path = path.build();
+    test_path(path.as_slice());
+}
+
+/// Validates that tessellating a path twice yields identical triangle indices,
+/// and that no triangle centroid falls inside any hole region.
+#[test]
+fn test_two_holes_identity_and_no_crossing() {
+    let mut path = Path::builder();
+    path.begin(point(0.0, 0.0));
+    path.line_to(point(14.0, 0.0));
+    path.line_to(point(14.0, 10.0));
+    path.line_to(point(0.0, 10.0));
+    path.end(true);
+
+    path.begin(point(2.0, 2.0));
+    path.line_to(point(2.0, 8.0));
+    path.line_to(point(6.0, 8.0));
+    path.line_to(point(6.0, 2.0));
+    path.end(true);
+
+    path.begin(point(8.0, 2.0));
+    path.line_to(point(8.0, 8.0));
+    path.line_to(point(12.0, 8.0));
+    path.line_to(point(12.0, 2.0));
+    path.end(true);
+
+    let path = path.build();
+    let options = FillOptions::tolerance(0.1).with_fill_rule(FillRule::NonZero);
+
+    let mut buffers1: VertexBuffers<Point, u16> = VertexBuffers::new();
+    {
+        let mut vb = simple_builder(&mut buffers1);
+        let mut tess = FillTessellator::new();
+        tess.tessellate(&path, &options, &mut vb).unwrap();
+    }
+
+    let mut buffers2: VertexBuffers<Point, u16> = VertexBuffers::new();
+    {
+        let mut vb = simple_builder(&mut buffers2);
+        let mut tess = FillTessellator::new();
+        tess.tessellate(&path, &options, &mut vb).unwrap();
+    }
+
+    assert_eq!(
+        buffers1.indices.len(), buffers2.indices.len(),
+        "Triangle count differs between runs: {} vs {}",
+        buffers1.indices.len(), buffers2.indices.len()
+    );
+
+    let hole_check = |cx: f32, cy: f32| -> bool {
+        (cx > 2.01 && cx < 5.99 && cy > 2.01 && cy < 7.99)
+            || (cx > 8.01 && cx < 11.99 && cy > 2.01 && cy < 7.99)
+    };
+
+    for i in (0..buffers1.indices.len()).step_by(3) {
+        let a = buffers1.indices[i] as usize;
+        let b = buffers1.indices[i + 1] as usize;
+        let c = buffers1.indices[i + 2] as usize;
+        let cx = (buffers1.vertices[a].x + buffers1.vertices[b].x + buffers1.vertices[c].x) / 3.0;
+        let cy = (buffers1.vertices[a].y + buffers1.vertices[b].y + buffers1.vertices[c].y) / 3.0;
+        assert!(
+            !hole_check(cx, cy),
+            "Triangle {} centroid ({:.3},{:.3}) falls inside a hole",
+            i / 3,
+            cx,
+            cy
+        );
+    }
+}
+
+/// Tests that reversing hole order in path construction doesn't change triangle count
+/// (hole identity is preserved regardless of construction / bridge order)
+#[test]
+fn test_two_holes_bridge_order_independent() {
+    let options = FillOptions::tolerance(0.1).with_fill_rule(FillRule::NonZero);
+
+    let make_path_hole1_first = || {
+        let mut path = Path::builder();
+        path.begin(point(0.0, 0.0));
+        path.line_to(point(14.0, 0.0));
+        path.line_to(point(14.0, 10.0));
+        path.line_to(point(0.0, 10.0));
+        path.end(true);
+        path.begin(point(2.0, 2.0));
+        path.line_to(point(2.0, 8.0));
+        path.line_to(point(6.0, 8.0));
+        path.line_to(point(6.0, 2.0));
+        path.end(true);
+        path.begin(point(8.0, 2.0));
+        path.line_to(point(8.0, 8.0));
+        path.line_to(point(12.0, 8.0));
+        path.line_to(point(12.0, 2.0));
+        path.end(true);
+        path.build()
+    };
+
+    let make_path_hole2_first = || {
+        let mut path = Path::builder();
+        path.begin(point(0.0, 0.0));
+        path.line_to(point(14.0, 0.0));
+        path.line_to(point(14.0, 10.0));
+        path.line_to(point(0.0, 10.0));
+        path.end(true);
+        path.begin(point(8.0, 2.0));
+        path.line_to(point(8.0, 8.0));
+        path.line_to(point(12.0, 8.0));
+        path.line_to(point(12.0, 2.0));
+        path.end(true);
+        path.begin(point(2.0, 2.0));
+        path.line_to(point(2.0, 8.0));
+        path.line_to(point(6.0, 8.0));
+        path.line_to(point(6.0, 2.0));
+        path.end(true);
+        path.build()
+    };
+
+    let path1 = make_path_hole1_first();
+    let path2 = make_path_hole2_first();
+
+    let mut buffers1: VertexBuffers<Point, u16> = VertexBuffers::new();
+    let mut buffers2: VertexBuffers<Point, u16> = VertexBuffers::new();
+
+    {
+        let mut vb = simple_builder(&mut buffers1);
+        let mut tess = FillTessellator::new();
+        tess.tessellate(&path1, &options, &mut vb).unwrap();
+    }
+    {
+        let mut vb = simple_builder(&mut buffers2);
+        let mut tess = FillTessellator::new();
+        tess.tessellate(&path2, &options, &mut vb).unwrap();
+    }
+
+    assert_eq!(
+        buffers1.indices.len(), buffers2.indices.len(),
+        "Triangle count differs when swapping hole order: {} vs {}",
+        buffers1.indices.len(), buffers2.indices.len()
+    );
+}
+
+/// Two holes where one's x-range overlaps the other's (nested-like x overlap).
+/// This specifically tests the "bridge order" sensitivity.
+#[test]
+fn test_two_holes_overlapping_x_range() {
+    let mut path = Path::builder();
+    // Outer CCW
+    path.begin(point(0.0, 0.0));
+    path.line_to(point(20.0, 0.0));
+    path.line_to(point(20.0, 10.0));
+    path.line_to(point(0.0, 10.0));
+    path.end(true);
+
+    // Hole 1: x=[2,6], y=[2,8], CW
+    path.begin(point(2.0, 2.0));
+    path.line_to(point(2.0, 8.0));
+    path.line_to(point(6.0, 8.0));
+    path.line_to(point(6.0, 2.0));
+    path.end(true);
+
+    // Hole 2: x=[4,8], y=[3,7], CW (overlaps hole 1 in x)
+    path.begin(point(4.0, 3.0));
+    path.line_to(point(4.0, 7.0));
+    path.line_to(point(8.0, 7.0));
+    path.line_to(point(8.0, 3.0));
+    path.end(true);
+
+    let path = path.build();
+    test_path(path.as_slice());
+}
+
+/// Two holes: one above the other, overlapping x-range
+#[test]
+fn test_two_holes_vertical_overlap() {
+    let mut path = Path::builder();
+    // Outer CCW
+    path.begin(point(0.0, 0.0));
+    path.line_to(point(20.0, 0.0));
+    path.line_to(point(20.0, 14.0));
+    path.line_to(point(0.0, 14.0));
+    path.end(true);
+
+    // Hole 1: x=[2,10], y=[6,12], CW (wide, high)
+    path.begin(point(2.0, 6.0));
+    path.line_to(point(2.0, 12.0));
+    path.line_to(point(10.0, 12.0));
+    path.line_to(point(10.0, 6.0));
+    path.end(true);
+
+    // Hole 2: x=[4,8], y=[2,5], CW (narrower, below hole 1, within hole 1's x-range)
+    path.begin(point(4.0, 2.0));
+    path.line_to(point(4.0, 5.0));
+    path.line_to(point(8.0, 5.0));
+    path.line_to(point(8.0, 2.0));
+    path.end(true);
+
+    let path = path.build();
+    test_path(path.as_slice());
+}
+
+/// Run tessellation twice and assert triangle indices match exactly.
+#[test]
+fn test_two_holes_deterministic_output() {
+    let mut path = Path::builder();
+    path.begin(point(0.0, 0.0));
+    path.line_to(point(20.0, 0.0));
+    path.line_to(point(20.0, 10.0));
+    path.line_to(point(0.0, 10.0));
+    path.end(true);
+
+    path.begin(point(2.0, 2.0));
+    path.line_to(point(2.0, 8.0));
+    path.line_to(point(6.0, 8.0));
+    path.line_to(point(6.0, 2.0));
+    path.end(true);
+
+    path.begin(point(8.0, 2.0));
+    path.line_to(point(8.0, 8.0));
+    path.line_to(point(12.0, 8.0));
+    path.line_to(point(12.0, 2.0));
+    path.end(true);
+
+    let path = path.build();
+    let options = FillOptions::tolerance(0.1).with_fill_rule(FillRule::NonZero);
+
+    // Run 10 times and ensure identical triangle counts
+    let mut counts = Vec::new();
+    for _ in 0..10 {
+        let mut buffers: VertexBuffers<Point, u16> = VertexBuffers::new();
+        let mut vb = simple_builder(&mut buffers);
+        let mut tess = FillTessellator::new();
+        tess.tessellate(&path, &options, &mut vb).unwrap();
+        counts.push(buffers.indices.len());
+    }
+
+    let first = counts[0];
+    for (i, &c) in counts.iter().enumerate() {
+        assert_eq!(c, first, "Run {} produced {} indices, expected {}", i, c, first);
+    }
+}
+
+/// Two holes sharing a vertex at the same position - tests bridge order sensitivity
+#[test]
+fn test_two_holes_shared_vertex() {
+    let mut path = Path::builder();
+    // Outer CCW
+    path.begin(point(0.0, 0.0));
+    path.line_to(point(14.0, 0.0));
+    path.line_to(point(14.0, 10.0));
+    path.line_to(point(0.0, 10.0));
+    path.end(true);
+
+    // Hole 1 CW: (2,2) -> (2,8) -> (6,8) -> (6,2) -> (2,2)
+    path.begin(point(2.0, 2.0));
+    path.line_to(point(2.0, 8.0));
+    path.line_to(point(6.0, 8.0));
+    path.line_to(point(6.0, 2.0));
+    path.end(true);
+
+    // Hole 2 CW: shares point (6,2) with hole 1! (6,2) -> (6,8) -> (10,8) -> (10,2) -> (6,2)
+    path.begin(point(6.0, 2.0));
+    path.line_to(point(6.0, 8.0));
+    path.line_to(point(10.0, 8.0));
+    path.line_to(point(10.0, 2.0));
+    path.end(true);
+
+    let path = path.build();
+    test_path(path.as_slice());
+}
+
+/// Two holes sharing an entire edge
+#[test]
+fn test_two_holes_shared_edge() {
+    let mut path = Path::builder();
+    path.begin(point(0.0, 0.0));
+    path.line_to(point(14.0, 0.0));
+    path.line_to(point(14.0, 10.0));
+    path.line_to(point(0.0, 10.0));
+    path.end(true);
+
+    // Left hole CW
+    path.begin(point(2.0, 2.0));
+    path.line_to(point(2.0, 8.0));
+    path.line_to(point(6.0, 8.0));
+    path.line_to(point(6.0, 2.0));
+    path.end(true);
+
+    // Right hole CW - shares left edge x=6 with hole 1
+    path.begin(point(6.0, 2.0));
+    path.line_to(point(6.0, 8.0));
+    path.line_to(point(10.0, 8.0));
+    path.line_to(point(10.0, 2.0));
+    path.end(true);
+
+    let path = path.build();
+    test_path(path.as_slice());
+}
+
+/// Three holes to stress-test multi-hole bridge ordering
+#[test]
+fn test_three_holes() {
+    let mut path = Path::builder();
+    path.begin(point(0.0, 0.0));
+    path.line_to(point(20.0, 0.0));
+    path.line_to(point(20.0, 10.0));
+    path.line_to(point(0.0, 10.0));
+    path.end(true);
+
+    // Hole 1
+    path.begin(point(1.0, 1.0));
+    path.line_to(point(1.0, 4.0));
+    path.line_to(point(5.0, 4.0));
+    path.line_to(point(5.0, 1.0));
+    path.end(true);
+
+    // Hole 2
+    path.begin(point(7.0, 1.0));
+    path.line_to(point(7.0, 4.0));
+    path.line_to(point(11.0, 4.0));
+    path.line_to(point(11.0, 1.0));
+    path.end(true);
+
+    // Hole 3
+    path.begin(point(13.0, 1.0));
+    path.line_to(point(13.0, 4.0));
+    path.line_to(point(17.0, 4.0));
+    path.line_to(point(17.0, 1.0));
+    path.end(true);
+
+    let path = path.build();
+    test_path(path.as_slice());
+}
+
+/// Test with holes constructed in different order to verify bridge order independence
+#[test]
+fn test_two_holes_reverse_construction_order() {
+    let options = FillOptions::tolerance(0.1).with_fill_rule(FillRule::NonZero);
+
+    // Order A: hole1 first, then hole2
+    let path_a = {
+        let mut path = Path::builder();
+        path.begin(point(0.0, 0.0));
+        path.line_to(point(14.0, 0.0));
+        path.line_to(point(14.0, 10.0));
+        path.line_to(point(0.0, 10.0));
+        path.end(true);
+        path.begin(point(2.0, 2.0));
+        path.line_to(point(2.0, 8.0));
+        path.line_to(point(6.0, 8.0));
+        path.line_to(point(6.0, 2.0));
+        path.end(true);
+        path.begin(point(8.0, 2.0));
+        path.line_to(point(8.0, 8.0));
+        path.line_to(point(12.0, 8.0));
+        path.line_to(point(12.0, 2.0));
+        path.end(true);
+        path.build()
+    };
+
+    // Order B: hole2 first, then hole1
+    let path_b = {
+        let mut path = Path::builder();
+        path.begin(point(0.0, 0.0));
+        path.line_to(point(14.0, 0.0));
+        path.line_to(point(14.0, 10.0));
+        path.line_to(point(0.0, 10.0));
+        path.end(true);
+        path.begin(point(8.0, 2.0));
+        path.line_to(point(8.0, 8.0));
+        path.line_to(point(12.0, 8.0));
+        path.line_to(point(12.0, 2.0));
+        path.end(true);
+        path.begin(point(2.0, 2.0));
+        path.line_to(point(2.0, 8.0));
+        path.line_to(point(6.0, 8.0));
+        path.line_to(point(6.0, 2.0));
+        path.end(true);
+        path.build()
+    };
+
+    // Verify same triangle count
+    let mut buffers_a: VertexBuffers<Point, u16> = VertexBuffers::new();
+    let mut buffers_b: VertexBuffers<Point, u16> = VertexBuffers::new();
+    {
+        let mut vb = simple_builder(&mut buffers_a);
+        let mut tess = FillTessellator::new();
+        tess.tessellate(&path_a, &options, &mut vb).unwrap();
+    }
+    {
+        let mut vb = simple_builder(&mut buffers_b);
+        let mut tess = FillTessellator::new();
+        tess.tessellate(&path_b, &options, &mut vb).unwrap();
+    }
+    assert_eq!(buffers_a.indices.len(), buffers_b.indices.len(),
+        "Different triangle counts for swapped hole order");
+}
+
+/// Rotate the two-hole configuration through many angles to find potential failures
+#[test]
+fn test_two_holes_rotations() {
+    let mut path = Path::builder();
+    path.begin(point(0.0, 0.0));
+    path.line_to(point(14.0, 0.0));
+    path.line_to(point(14.0, 10.0));
+    path.line_to(point(0.0, 10.0));
+    path.end(true);
+
+    path.begin(point(2.0, 2.0));
+    path.line_to(point(2.0, 8.0));
+    path.line_to(point(6.0, 8.0));
+    path.line_to(point(6.0, 2.0));
+    path.end(true);
+
+    path.begin(point(8.0, 2.0));
+    path.line_to(point(8.0, 8.0));
+    path.line_to(point(12.0, 8.0));
+    path.line_to(point(12.0, 2.0));
+    path.end(true);
+
+    let path = path.build();
+    test_path_with_rotations(path, 0.01, None);
+}

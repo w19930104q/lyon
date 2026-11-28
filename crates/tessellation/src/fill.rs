@@ -1515,7 +1515,14 @@ impl FillTessellator {
             tess_log!(self, "split event");
 
             let left_enclosing_edge_idx = scan.above.start - 1;
-            self.split_event(left_enclosing_edge_idx, winding.span_index);
+            let inserted_at = self.split_event(left_enclosing_edge_idx, winding.span_index);
+            // split_event inserts a new span. If it was inserted at or before
+            // winding.span_index, the span that winding.span_index was pointing
+            // to has shifted right by one and we must adjust the index so that
+            // subsequent begin_span calls target the correct span.
+            if inserted_at <= winding.span_index {
+                winding.span_index += 1;
+            }
         }
 
         // Go through the edges that start at the current point and emit
@@ -1606,7 +1613,7 @@ impl FillTessellator {
         }
     }
 
-    fn split_event(&mut self, left_enclosing_edge_idx: ActiveEdgeIdx, left_span_idx: SpanIdx) {
+    fn split_event(&mut self, left_enclosing_edge_idx: ActiveEdgeIdx, left_span_idx: SpanIdx) -> SpanIdx {
         let right_enclosing_edge_idx = left_enclosing_edge_idx + 1;
 
         let upper_left = self.active.edges[left_enclosing_edge_idx].from;
@@ -1651,6 +1658,8 @@ impl FillTessellator {
             self.current_vertex,
             Side::Left,
         );
+
+        new_span_idx
     }
 
 /// Looks for the closest intersection between the pending edge described by
