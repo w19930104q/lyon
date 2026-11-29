@@ -878,3 +878,126 @@ fn offset_error_bound_holds() {
         }
     }
 }
+
+#[test]
+fn closed_path_with_cubic_cusp_retry() {
+    // A closed path with a cubic bezier that has a cusp. Stroking it at
+    // different widths must always produce complete closed contours.
+    //
+    // The first attempt with a large width can cause the offset to exceed
+    // the radius of curvature at the cusp; the retry with a smaller width
+    // must still produce a correct result. The old contour from the first
+    // attempt must not be corrupted by a missing closing segment.
+
+    let cusp = cubic([
+        (0.0, 0.0),
+        (100.0, 100.0),
+        (0.0, 100.0),
+        (100.0, 0.0),
+    ]);
+
+    let tolerance = 0.25;
+    let mut stroker = Stroker::new();
+
+    // Sweep widths: large (may hit cusp issues), medium, small.
+    for half_width in [25.0, 10.0, 3.0] {
+        let mut builder = Path::builder();
+        {
+            let options = StrokeToFillOptions::new(half_width * 2.0)
+                .with_line_join(LineJoin::Round)
+                .with_line_cap(LineCap::Butt)
+                .with_tolerance(tolerance);
+            let mut stroke = stroker.builder(&mut builder, &options);
+            stroke.begin(point(0.0, 0.0));
+            stroke.cubic_bezier_to(cusp.ctrl1, cusp.ctrl2, cusp.to);
+            stroke.line_to(point(0.0, 0.0));
+            stroke.end(true);
+        }
+        let path = builder.build();
+
+        // The start point must be covered by both sides of the stroke.
+        for offset in [
+            Vector::new(half_width * 0.2, 0.0),
+            Vector::new(-half_width * 0.2, 0.0),
+            Vector::new(0.0, half_width * 0.2),
+        ] {
+            let p = point(0.0, 0.0) + offset;
+            let w = winding_number(&path, p, tolerance * 0.1);
+            assert!(w != 0, "half_width {half_width}: start {p:?} not covered");
+        }
+
+        // The cusp tip region must be covered.
+        let cusp_tip = cusp.sample(0.5);
+        let p = cusp_tip + Vector::new(0.0, half_width * 0.5);
+        let w = winding_number(&path, p, tolerance * 0.1);
+        assert!(w != 0, "half_width {half_width}: cusp tip {p:?} not covered");
+    }
+}
+
+#[test]
+fn closed_cubic_cusp_small_width_after_large_width() {
+    // When a closed path with a cubic cusp is stroked first with a large
+    // width (which may cause the offset to exceed the radius of curvature at
+    // the cusp and trigger the cusp-avoidance path), and then with a small
+    // width, the small-width contour must still be complete — it must not
+    // inherit a corrupted prev_endpoint from the previous attempt.
+
+    let cusp = cubic([
+        (0.0, 0.0),
+        (100.0, 100.0),
+        (0.0, 100.0),
+        (100.0, 0.0),
+    ]);
+
+    let tolerance = 0.25;
+    let mut stroker = Stroker::new();
+
+    // First attempt: large width.
+    {
+        let mut builder = Path::builder();
+        let options = StrokeToFillOptions::new(50.0)
+            .with_line_join(LineJoin::Round)
+            .with_line_cap(LineCap::Butt)
+            .with_tolerance(tolerance);
+        {
+            let mut stroke = stroker.builder(&mut builder, &options);
+            stroke.begin(point(0.0, 0.0));
+            stroke.cubic_bezier_to(cusp.ctrl1, cusp.ctrl2, cusp.to);
+            stroke.line_to(point(0.0, 0.0));
+            stroke.end(true);
+        }
+        let path = builder.build();
+        // The large-width contour should still cover the start.
+        let p = point(5.0, 5.0);
+        let w = winding_number(&path, p, tolerance * 0.1);
+        assert!(w != 0, "large width: start not covered");
+    }
+
+    // Second attempt: small width, reusing the same Stroker.
+    {
+        let mut builder = Path::builder();
+        let options = StrokeToFillOptions::new(6.0)
+            .with_line_join(LineJoin::Round)
+            .with_line_cap(LineCap::Butt)
+            .with_tolerance(tolerance);
+        {
+            let mut stroke = stroker.builder(&mut builder, &options);
+            stroke.begin(point(0.0, 0.0));
+            stroke.cubic_bezier_to(cusp.ctrl1, cusp.ctrl2, cusp.to);
+            stroke.line_to(point(0.0, 0.0));
+            stroke.end(true);
+        }
+        let path = builder.build();
+        // The small-width contour must be complete.
+        for offset in [
+            Vector::new(1.0, 1.0),
+            Vector::new(-1.0, 1.0),
+            Vector::new(1.0, -1.0),
+        ] {
+            let p = point(0.0, 0.0) + offset;
+            let w = winding_number(&path, p, tolerance * 0.1);
+            assert!(w != 0, "small width: {p:?} not covered");
+        }
+    }
+}
+

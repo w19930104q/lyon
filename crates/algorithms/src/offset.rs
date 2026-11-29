@@ -369,7 +369,6 @@ impl<const N: usize> Offsetter<N> {
         let num_steps = self.num_steps;
         self.add_quadratic_bezier(&curve, outputs);
         if self.num_steps != num_steps {
-            // See cubic_bezier_to.
             self.prev_endpoint = curve.to;
         }
         self.position = to;
@@ -383,17 +382,15 @@ impl<const N: usize> Offsetter<N> {
             ctrl2,
             to,
         };
-        // The quadratic bézier curves that approximate the cubic bézier curve
-        // start on the displaced curve.
         self.position = curve.from;
         let num_steps = self.num_steps;
-        self.add_cubic_bezier(&curve, outputs);
+        let reached_end = self.add_cubic_bezier(&curve, outputs);
 
-        // If the curve added segments to the outputs, it ends exactly at `to`,
-        // even where its last part does not: split_range has rounding errors, the
-        // last part can stop before a cusp, or be discarded for being too short.
-        // This avoids tiny closing segments with arbitrary directions.
-        if self.num_steps != num_steps {
+        if reached_end && self.num_steps != num_steps {
+            // If the offset reached the end of the cubic, force prev_endpoint
+            // to `to` so that a discarded short last part or a split_range
+            // rounding error does not create a tiny closing segment with an
+            // arbitrary direction.
             self.prev_endpoint = to;
         }
         self.position = to;
@@ -466,7 +463,7 @@ impl<const N: usize> Offsetter<N> {
 
         let offsets = self.sides.map(|side| side.offset);
         let mut first = true;
-        for_each_offsets(curve, offsets, self.tolerance, &mut |sub_curves| {
+        let completed = for_each_offsets(curve, offsets, self.tolerance, &mut |sub_curves| {
             let mut segments = sub_curves.map(Seg::Quadratic);
             if first {
                 first = false;
@@ -476,17 +473,19 @@ impl<const N: usize> Offsetter<N> {
                 self.step_without_join(&segments, outputs)
             }
         });
-        self.prev_tangent = (curve.to - curve.ctrl).normalize();
-        self.prev_endpoint = curve.to;
+        if completed {
+            self.prev_tangent = (curve.to - curve.ctrl).normalize();
+            self.prev_endpoint = curve.to;
+        }
     }
 
-    fn add_cubic_bezier(&mut self, curve: &CubicBezierSegment<f32>, outputs: &mut [&mut dyn PathBuilder; N]) {
+    fn add_cubic_bezier(&mut self, curve: &CubicBezierSegment<f32>, outputs: &mut [&mut dyn PathBuilder; N]) -> bool {
         if cubic_bezier_is_linear(curve, self.tolerance) {
             for t in cubic_bezier_turnarounds(curve) {
                 self.line_to(curve.sample(t), outputs);
             }
             self.line_to(curve.to, outputs);
-            return;
+            return true;
         }
 
         // Leave a small gap around the cusps, where the tangent is undefined. The
@@ -509,6 +508,9 @@ impl<const N: usize> Offsetter<N> {
             sub_curve.for_each_quadratic_bezier(self.tolerance, &mut |quad| {
                 self.quadratic_bezier_to(quad.ctrl, quad.to, outputs)
             });
+            true
+        } else {
+            false
         }
     }
 
@@ -840,7 +842,8 @@ pub(crate) fn for_each_offsets<S: Scalar, F, const N: usize>(
     dists: [S; N],
     tolerance: S,
     cb: &mut F,
-) where
+) -> bool
+where
     F: FnMut(&[QuadraticBezierSegment<S>; N]),
 {
     const { assert!(N >= 1 && N <= 2) };
@@ -865,12 +868,21 @@ pub(crate) fn for_each_offsets<S: Scalar, F, const N: usize>(
     splits.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
     let mut t0 = S::ZERO;
+    let mut completed = true;
     for t1 in splits.into_iter().chain(Some(S::ONE)) {
         if t1 > t0 {
-            for_each_offset_inner(curve, t0..t1, dists, tolerance, cb);
+            if !for_each_offset_inner(curve, t0..t1, dists, tolerance, cb) {
+                // A cusp inside the range made it return early.  Only the
+                // final range (t1 == 1.0) determines whether the offset
+                // reaches the endpoint.
+                if t1 == S::ONE {
+                    completed = false;
+                }
+            }
             t0 = t1;
         }
     }
+    completed
 }
 
 /// Parameters, in increasing order, at which a cubic bézier curve that lies on
@@ -1066,7 +1078,8 @@ pub(crate) fn for_each_offset_inner<S: Scalar, F, const N: usize>(
     dists: [S; N],
     tolerance: S,
     cb: &mut F,
-) where
+) -> bool
+where
     F: FnMut(&[QuadraticBezierSegment<S>; N]),
 {
     debug_assert!(curve.from.is_finite());
@@ -1151,7 +1164,7 @@ pub(crate) fn for_each_offset_inner<S: Scalar, F, const N: usize>(
             // by 180 degrees (or the curve is degenerate). The offset is
             // discontinuous there, so no sub-curve is emitted for the range:
             // the caller joins the sub-curves on each side of the cusp.
-            return;
+            return false;
         }
         let offset_curves: [QuadraticBezierSegment<S>; N] =
             core::array::from_fn(|i| QuadraticBezierSegment {
@@ -1201,6 +1214,7 @@ pub(crate) fn for_each_offset_inner<S: Scalar, F, const N: usize>(
             range.end = range.start + step * S::HALF;
         }
     }
+    true
 }
 
 /// Upper bound of the distance between the offset sub-curve that
